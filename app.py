@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import json
 import os
 import pandas as pd
 import requests
@@ -86,8 +87,8 @@ ODDS_BASE_URL = "https://api.the-odds-api.com/v4/sports/basketball_nba"
 # --- INICJALIZACJA CHMURY SUPABASE ---
 @st.cache_resource
 def get_supabase_client() -> Client:
-    url = st.secrets.get("SUPABASE_URL", os.environ.get("SUPABASE_URL")) if hasattr(st, "secrets") else os.environ.get("SUPABASE_URL")
-    key = st.secrets.get("SUPABASE_KEY", os.environ.get("SUPABASE_KEY")) if hasattr(st, "secrets") else os.environ.get("SUPABASE_KEY")
+    url = st.secrets.get("SUPABASE_URL", os.environ.get("SUPABASE_URL"))
+    key = st.secrets.get("SUPABASE_KEY", os.environ.get("SUPABASE_KEY"))
     if not url or not key:
         st.error("Brak kluczy SUPABASE_URL lub SUPABASE_KEY w Secrets Streamlit Cloud!")
         st.stop()
@@ -178,6 +179,7 @@ def save_bet(date, match, pick, odds):
         if existing.data:
             st.warning("⚠️ Ten typ jest już w bazie – pomijam duplikat.")
             return
+
         data = {
             "date": date,
             "match": match,
@@ -223,7 +225,7 @@ def save_model_weights(weights_dict):
             {
                 "team_name": team_name,
                 "off_corr": round(float(np.clip(vals.get("off_corr", 0.0), -3.0, 3.0)), 2),
-                "def_corr": round(float(np.clip(vals.get("def_corr", 0.0), -3.0, 3.0)), 2),
+                "def_corr": round(float(np.clip(vals.get("def_corr", 0.0), -3.0, 3.0)), 2)
             }
             for team_name, vals in weights_dict.items()
         ]
@@ -233,7 +235,6 @@ def save_model_weights(weights_dict):
 
 @st.cache_data(ttl=43200, show_spinner=False)
 def update_model_weights_from_bets():
-    """Kalibracja rezydualna z wygaszaniem (zamiast ślepego karania za przegrany kupon)."""
     bets = load_bets()
     settled_bets = [
         b for b in bets
@@ -287,7 +288,7 @@ def auto_settle_from_odds_api(api_key):
     url = f"{ODDS_BASE_URL}/scores"
     params = {"apiKey": api_key, "daysFrom": 3}
     try:
-        res = requests.get(url, params=params, timeout=8)
+        res = requests.get(url, params=params, timeout=5)
         if res.status_code == 200:
             scores_data = res.json()
             for match in scores_data:
@@ -359,8 +360,10 @@ def fetch_nba_standings():
     season_year = now.year + 1 if now.month >= 10 else now.year
     url = f"https://site.api.espn.com/apis/v2/sports/basketball/nba/standings?season={season_year}"
     headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.espn.com/"
     }
     teams_dict = {}
     for _ in range(3):
@@ -412,7 +415,7 @@ def fetch_nba_standings():
         except Exception:
             pass
     if not teams_dict:
-        st.error("⚠️ Nie udało się pobrać aktualnej tabeli z API ESPN.")
+        st.error("⚠️ Nie udało się pobrać aktualnej tabeli z API ESPN (błąd dostępu). Odśwież stronę za chwilę lub sprawdź połączenie z siecią.")
         st.stop()
     return teams_dict, season_year
 
@@ -422,112 +425,358 @@ def fetch_live_odds(api_key):
         return []
     url = f"{ODDS_BASE_URL}/odds?apiKey={api_key}&regions=us,eu&markets=h2h,spreads,totals&oddsFormat=decimal"
     try:
-        res = requests.get(url, timeout=8)
+        res = requests.get(url, timeout=5)
         return res.json() if res.status_code == 200 else []
     except Exception:
         return []
+
+def get_user_team_modifier(team_name):
+    try:
+        bets = load_bets()
+        settled = [b for b in bets if b.get("status") in ["Wygrany", "Przegrany"]]
+        if not settled:
+            return 0.0, 0
+        team_bets = [
+            b for b in settled
+            if team_name.lower() in str(b.get("pick", "")).lower() or
+               team_name.split()[-1].lower() in str(b.get("pick", "")).lower()
+        ]
+        if len(team_bets) < 3:
+            return 0.0, len(team_bets)
+        wins = len([b for b in team_bets if b.get("status") == "Wygrany"])
+        wr = (wins / len(team_bets)) * 100
+        if wr >= 70.0:
+            return 0.04, len(team_bets)
+        elif wr <= 40.0:
+            return -0.05, len(team_bets)
+    except Exception:
+        pass
+    return 0.0, 0
+
+def predict_matchup_advanced(home_team, away_team, home_injury_adj=0.0, away_injury_adj=0.0, home_b2b=False, away_b2b=False):
+    b2b_home_penalty = 2.5 if home_b2b else 0.0
+    b2b_away_penalty = 2.5 if away_b2b else 0.0
+    h_off = max(80.0, home_team.get("AVG_PTS_FOR") - home_injury_adj - b2b_home_penalty)
+    h_def = home_team.get("AVG_PTS_AGAINST")
+    a_off = max(80.0, away_team.get("AVG_PTS_FOR") - away_injury_adj - b2b_away_penalty)
+    a_def = away_team.get("AVG_PTS_AGAINST")
+    h_for_raw = home_team.get("AVG_PTS_FOR", 112.0)
+    h_ag_raw = home_team.get("AVG_PTS_AGAINST", 112.0)
+    a_for_raw = away_team.get("AVG_PTS_FOR", 112.0)
+    a_ag_raw = away_team.get("AVG_PTS_AGAINST", 112.0)
+
+    tactical_delta_home = 0.0
+    tactical_delta_away = 0.0
+    if h_for_raw >= 115.0 and a_for_raw >= 115.0 and (h_ag_raw >= 112.0 or a_ag_raw >= 112.0):
+        tactical_delta_home += 1.0
+        tactical_delta_away += 1.0
+    elif h_ag_raw <= 108.0 and a_ag_raw <= 108.0:
+        tactical_delta_home -= 1.0
+        tactical_delta_away -= 1.0
+
+    h_net = home_team.get("NET_RATING", 0.0)
+    a_net = away_team.get("NET_RATING", 0.0)
+    if home_team.get("W", 0) < home_team.get("L", 0) and h_net > 2.0:
+        tactical_delta_home += 0.8
+    if away_team.get("W", 0) < away_team.get("L", 0) and a_net > 2.0:
+        tactical_delta_away += 0.8
+
+    net_diff = h_net - a_net
+    power_diff = home_team.get("TOTAL_POWER") - away_team.get("TOTAL_POWER")
+    home_advantage = 3.0
+    expected_home_pts = (h_off + a_def) / 2 + (net_diff / 5) + (power_diff / 3) + (home_advantage / 2) + tactical_delta_home
+    expected_away_pts = (a_off + h_def) / 2 - (net_diff / 5) - (power_diff / 3) - (home_advantage / 2) + tactical_delta_away
+    expected_diff = expected_home_pts - expected_away_pts
+    base_prob_home = 1 / (1 + 10 ** (-expected_diff / 16.0))
+    h_mod, _ = get_user_team_modifier(home_team.get("TEAM_NAME", ""))
+    a_mod, _ = get_user_team_modifier(away_team.get("TEAM_NAME", ""))
+    prob_home = max(0.12, min(0.88, base_prob_home + h_mod - a_mod))
+    prob_away = 1 - prob_home
+    handicap = -round(expected_diff * 2) / 2
+    return {
+        "home_pts": round(expected_home_pts, 1),
+        "away_pts": round(expected_away_pts, 1),
+        "prob_home": prob_home,
+        "prob_away": prob_away,
+        "handicap": handicap,
+        "expected_diff": expected_diff,
+    }
+
+def analyze_matchup_archetype(home_team, away_team):
+    h_for = home_team.get("AVG_PTS_FOR", 112.0)
+    h_ag = home_team.get("AVG_PTS_AGAINST", 112.0)
+    a_for = away_team.get("AVG_PTS_FOR", 112.0)
+    a_ag = away_team.get("AVG_PTS_AGAINST", 112.0)
+    tags = []
+    if h_for >= 115.0 and a_for >= 115.0 and (h_ag >= 112.0 or a_ag >= 112.0):
+        tags.append("⚡ **SHOOTOUT (Szybkie Strzelanie - Automatyczna korekta +2.0 pkt):** Obie drużyny generują potężną ofensywę. Wysoki potencjał na OVER.")
+    elif h_ag <= 108.0 and a_ag <= 108.0:
+        tags.append("🛡️ **WOJNA W OKOPACH (Defensive Battle - Automatyczna korekta -2.0 pkt):** Spotkanie dwóch szczelnych defensyw (kandydat na UNDER).")
+    elif (h_for >= 116.0 and h_ag <= 108.0) or (a_for >= 116.0 and h_ag <= 108.0):
+        tags.append("⚔️ **ZDERZENIE ŻYWIOŁÓW:** Elitarna defensywa zderza się z ultra-ofensywą. Kluczem będzie skuteczność rzutów za 3.")
+    else:
+        tags.append("⚖️ **POJEDYNEK ZBALANSOWANY:** Standardowy profil matchupu ligowego.")
+    h_net = home_team.get("NET_RATING", 0.0)
+    a_net = away_team.get("NET_RATING", 0.0)
+    if home_team.get("W", 0) < home_team.get("L", 0) and h_net > 2.0:
+        tags.append(f"💎 **UKRYTY GIGANT (Automatyczny boost +0.8 pkt dla {home_team.get('TEAM_NAME')}):** Ujemny bilans przy wysokim Net Ratingu ({h_net:+.1f}).")
+    elif away_team.get("W", 0) < away_team.get("L", 0) and a_net > 2.0:
+        tags.append(f"💎 **UKRYTY GIGANT (Automatyczny boost +0.8 pkt dla {away_team.get('TEAM_NAME')}):** Ujemny bilans przy silnym Net Ratingu ({a_net:+.1f}).")
+    h_off_corr = home_team.get("OFF_CORR", 0.0)
+    if h_off_corr < -0.6:
+        tags.append(f"📉 **SPADEK FORMY ATAKU:** {home_team.get('TEAM_NAME')} notuje ostatnio niższą produkcję punktową niż średnia sezonowa.")
+    elif h_off_corr > 0.3:
+        tags.append(f"📈 **ROZPĘDZONA OFENSYWA:** {home_team.get('TEAM_NAME')} jest w wyraźnym gazie strzeleckim.")
+    return tags
+
+def analyze_upset_potential(home_team_name, away_team_name, home_inj, away_inj, expected_diff, bookie_h_odds, bookie_a_odds, prob_home, prob_away):
+    reasons = []
+    is_home_fav = expected_diff > 0
+    fav_team = home_team_name if is_home_fav else away_team_name
+    dog_team = away_team_name if is_home_fav else home_team_name
+    fav_inj = home_inj if is_home_fav else away_inj
+    dog_odds = bookie_a_odds if is_home_fav else bookie_h_odds
+    dog_prob = prob_away if is_home_fav else prob_home
+    fair_dog_odds = 1.0 / dog_prob if dog_prob > 0 else 99.0
+    if fav_inj >= 2.5:
+        reasons.append(f"Faworyt ({fav_team}) jest mocno osłabiony absencjami (kara: {fav_inj} pkt).")
+    if abs(expected_diff) < 5.0:
+        reasons.append(f"Bardzo wyrównany mecz na papierze (różnica tylko {abs(expected_diff):.1f} pkt).")
+    if dog_odds > 0:
+        if dog_odds > fair_dog_odds:
+            reasons.append(f"Wykryto +EV dla underdoga ({dog_team}): Kurs bukmachera ({dog_odds}) przewyższa sprawiedliwą wycenę modelu ({fair_dog_odds:.2f}).")
+        else:
+            reasons.append(f"⚠️ Uwaga: Kurs bukmachera na underdoga ({dog_team}) wynosi {dog_odds}, podczas gdy model wycenia go na {fair_dog_odds:.2f} (brak Value).")
+    return fav_team, dog_team, reasons, fair_dog_odds
 
 def calculate_kelly_stake(bankroll, probability, odds):
     if odds <= 1.0:
         return 0.0
     kelly_fraction = (probability * odds - 1.0) / (odds - 1.0)
-    return round(bankroll * max(0.0, kelly_fraction * 0.25), 2)
+    safe_kelly = max(0.0, kelly_fraction * 0.25)
+    return round(bankroll * safe_kelly, 2)
 
-def predict_matchup_advanced(home_team, away_team, home_injury_adj=0.0, away_injury_adj=0.0, home_b2b=False, away_b2b=False):
-    h_off = max(80.0, home_team.get("AVG_PTS_FOR") - home_injury_adj - (2.5 if home_b2b else 0.0))
-    a_off = max(80.0, away_team.get("AVG_PTS_FOR") - away_injury_adj - (2.5 if away_b2b else 0.0))
-    h_def = home_team.get("AVG_PTS_AGAINST")
-    a_def = away_team.get("AVG_PTS_AGAINST")
-    net_diff = home_team.get("NET_RATING", 0.0) - away_team.get("NET_RATING", 0.0)
-    power_diff = home_team.get("TOTAL_POWER", 0.0) - away_team.get("TOTAL_POWER", 0.0)
-    exp_h = (h_off + a_def) / 2 + net_diff / 5 + power_diff / 3 + 1.5
-    exp_a = (a_off + h_def) / 2 - net_diff / 5 - power_diff / 3 - 1.5
-    diff = exp_h - exp_a
-    prob_h = max(0.12, min(0.88, 1 / (1 + 10 ** (-diff / 16.0))))
-    return {
-        "home_pts": round(exp_h, 1),
-        "away_pts": round(exp_a, 1),
-        "prob_home": prob_h,
-        "prob_away": 1 - prob_h,
-        "expected_diff": diff,
-    }
-
-st.title("🏀 Advanced Multi-Factor NBA Predictor (Kalibracja 2026/27 & Auto-Sync)")
+st.title("🏀 Advanced Multi-Factor NBA Predictor (Zautomatyzowane Korekty & Realne Linie)")
 
 api_key_input = st.sidebar.text_input("The Odds API Key", value=DEFAULT_API_KEY, type="password")
-bankroll = st.sidebar.number_input("Twój Budżet (Bankroll PLN)", min_value=10.0, value=1000.0, step=50.0)
-staking_mode = st.sidebar.radio("Tryb stawek (ROI / Wykres)", ["Płaska (10 PLN)", "Kelly 0.25x (z bankrolla)"])
+bankroll = st.sidebar.number_input("Twój Budżet (Bankroll PLN / USD)", min_value=10.0, value=1000.0, step=50.0)
 
 if st.sidebar.button("🔄 Rozlicz zaległe mecze (The Odds API)"):
-    auto_settle_from_odds_api(api_key_input)
+    with st.spinner("Rozliczanie bezbłędnie przez The Odds API..."):
+        auto_settle_from_odds_api(api_key_input)
     st.cache_data.clear()
+    st.sidebar.success("Zakończono rozliczanie!")
     st.rerun()
+
+st.sidebar.success("🟢 System (Automatyczne Korekty + Realne Linie + Supabase) Aktywny")
 
 teams_dict, season_year = fetch_nba_standings()
 live_odds_data = fetch_live_odds(api_key_input)
+
 try:
     update_model_weights_from_bets()
 except Exception:
     pass
 
-tab1, tab2, tab3 = st.tabs(["🏀 Terminarz & Filtr 1.40 / P>=70% / +EV", "📊 Tabela Ligi", "🎯 ROI & Krzywa Kapitału"])
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "🏀 Terminarz & Value Bets",
+    "📊 Tabela Ligi & Korekty",
+    "🎯 Terminal Analityczny & ROI",
+    "🧠 Granularny Profiler Drużyn i Rynków",
+    "📅 Audyt Kolejki",
+])
 
 with tab1:
-    st.caption("Twardy filtr selekcji głównej: Kurs ≥ 1.40, P_post ≥ 70%, EV > 0.")
+    st.subheader("Nadchodzące mecze & Automatyczny Audyt Decyzyjny")
     if not live_odds_data:
-        st.info("Brak aktywnych linii z The Odds API – tryb ręczny:")
-        teams_list = sorted(teams_dict.keys())
-        c1, c2 = st.columns(2)
-        h_t = c1.selectbox("Gospodarz", teams_list, index=0)
-        a_t = c2.selectbox("Gość", teams_list, index=1)
-        pred = predict_matchup_advanced(teams_dict[h_t], teams_dict[a_t])
-        st.metric("Prognoza wyniku", f"{pred['home_pts']} : {pred['away_pts']}")
+        st.info("Brak meczów z Odds API. Wybierz drużyny ręcznie z bazy ESPN:")
+        all_teams = sorted(list(teams_dict.keys()))
+        if all_teams:
+            c1, c2 = st.columns(2)
+            with c1:
+                manual_home = st.selectbox("Gospodarz:", all_teams, index=0)
+            with c2:
+                manual_away = st.selectbox("Gość:", all_teams, index=1 if len(all_teams) > 1 else 0)
+            if manual_home in teams_dict and manual_away in teams_dict:
+                res = predict_matchup_advanced(teams_dict[manual_home], teams_dict[manual_away])
+                st.markdown("---")
+                st.metric("Skorygowany Przewidywany Wynik", f"{res.get('home_pts')} : {res.get('away_pts')}")
     else:
-        labels = [f"[{m.get('commence_time','')[:16]}] {m.get('away_team')} @ {m.get('home_team')}" for m in live_odds_data]
-        sel = st.selectbox("Wybierz mecz:", labels)
-        m = live_odds_data[labels.index(sel)]
-        h_raw, a_raw = m.get("home_team"), m.get("away_team")
-        h_t = TEAM_NAME_MAPPING.get(h_raw, h_raw if h_raw in teams_dict else list(teams_dict.keys())[0])
-        a_t = TEAM_NAME_MAPPING.get(a_raw, a_raw if a_raw in teams_dict else list(teams_dict.keys())[1])
-        pred = predict_matchup_advanced(teams_dict[h_t], teams_dict[a_t])
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Prognoza", f"{pred['home_pts']} : {pred['away_pts']}")
-        c2.metric(f"P_post {h_t}", f"{pred['prob_home']*100:.1f}%")
-        c3.metric(f"P_post {a_t}", f"{pred['prob_away']*100:.1f}%")
+        match_labels = [f"[{m.get('commence_time', '')[:16].replace('T', ' ')} UTC] {m.get('away_team')} @ {m.get('home_team')}" for m in live_odds_data]
+        selected_match_label = st.selectbox("Wybierz nadchodzący mecz:", match_labels)
+        match_info = live_odds_data[match_labels.index(selected_match_label)]
+        raw_home = match_info.get("home_team")
+        raw_away = match_info.get("away_team")
+        matched_home = TEAM_NAME_MAPPING.get(raw_home, raw_home)
+        matched_away = TEAM_NAME_MAPPING.get(raw_away, raw_away)
+        if matched_home not in teams_dict:
+            matched_home = list(teams_dict.keys())[0]
+        if matched_away not in teams_dict:
+            matched_away = list(teams_dict.keys())[1]
+
+        st.markdown("<div class='injury-box'>", unsafe_allow_html=True)
+        st.subheader("⚙️ Automatyczne Czynniki Obciążeniowe (Match Context)")
+        col_c1, col_c2 = st.columns(2)
+        with col_c1:
+            home_b2b = st.checkbox(f"🚨 {matched_home} gra dzień po dniu (B2B)", value=False)
+            home_inj_adj = st.slider(f"Kara kontuzji: {matched_home}", 0.0, 8.0, 0.0, 0.5, key="h_inj")
+        with col_c2:
+            away_b2b = st.checkbox(f"🚨 {matched_away} gra dzień po dniu (B2B)", value=False)
+            away_inj_adj = st.slider(f"Kara kontuzji: {matched_away}", 0.0, 8.0, 0.0, 0.5, key="a_inj")
+        st.markdown("</div>", unsafe_allow_html=True)
+
+        total_injuries = home_inj_adj + away_inj_adj
+        res = predict_matchup_advanced(teams_dict[matched_home], teams_dict[matched_away], home_inj_adj, away_inj_adj, home_b2b, away_b2b)
+
+        bookie_h_odds, bookie_a_odds = 0.0, 0.0
+        home_spread_line, home_spread_odds = None, None
+        away_spread_line, away_spread_odds = None, None
+        for bookie in match_info.get("bookmakers", []):
+            for market in bookie.get("markets", []):
+                if market.get("key") == "h2h":
+                    for out in market.get("outcomes", []):
+                        out_name = out.get("name")
+                        if out_name == raw_home or TEAM_NAME_MAPPING.get(out_name, out_name) == matched_home:
+                            bookie_h_odds = float(out.get("price", 1.9))
+                        elif out_name == raw_away or TEAM_NAME_MAPPING.get(out_name, out_name) == matched_away:
+                            bookie_a_odds = float(out.get("price", 1.9))
+                elif market.get("key") == "spreads":
+                    for out in market.get("outcomes", []):
+                        out_name = out.get("name")
+                        if out_name == raw_home or TEAM_NAME_MAPPING.get(out_name, out_name) == matched_home:
+                            home_spread_line = float(out.get("point", 0.0))
+                            home_spread_odds = float(out.get("price", 1.9))
+                        elif out_name == raw_away or TEAM_NAME_MAPPING.get(out_name, out_name) == matched_away:
+                            away_spread_line = float(out.get("point", 0.0))
+                            away_spread_odds = float(out.get("price", 1.9))
+            if home_spread_line is not None and away_spread_line is not None and bookie_h_odds > 0:
+                break
+
+        fav, dog, upset_reasons, fair_dog = analyze_upset_potential(
+            matched_home, matched_away, home_inj_adj, away_inj_adj,
+            res.get('expected_diff'), bookie_h_odds, bookie_a_odds, res.get('prob_home'), res.get('prob_away')
+        )
+        is_high_risk = (0.40 < res.get('prob_home') < 0.60) and total_injuries > 4.0
+        if is_high_risk:
+            st.markdown(f"<div class='warning-box'>⚠️ WYSOKIE RYZYKO / UPSET ALERT: Suma kar: {total_injuries:.1f} pkt.</div>", unsafe_allow_html=True)
+
+        matchup_tags = analyze_matchup_archetype(teams_dict[matched_home], teams_dict[matched_away])
+        if matchup_tags:
+            st.markdown("<div class='injury-box' style='border-color: #1f6feb;'>", unsafe_allow_html=True)
+            st.subheader("🧬 Profil Taktyczny i Automatyczne Korekty Modelu")
+            for tag in matchup_tags:
+                st.markdown(f"• {tag}")
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Skorygowany Wynik", f"{res.get('home_pts')} : {res.get('away_pts')}")
+        c2.metric("Szacowana Różnica", f"{res.get('expected_diff'):+.1f} pkt")
+        c3.metric(f"Szansa {matched_home} (ML)", f"{res.get('prob_home')*100:.1f}%")
+        c4.metric(f"Szansa {matched_away} (ML)", f"{res.get('prob_away')*100:.1f}%")
+
+        st.markdown("---")
+        st.subheader("🎯 Kalkulator Value Betów (Moneyline w Korytarzu Zysku) + Stawka Kelly'ego")
+        fair_home = round(1 / res.get("prob_home"), 2)
+        fair_away = round(1 / res.get("prob_away"), 2)
+        col_b1, col_b2 = st.columns(2)
+        with col_b1:
+            st.write(f"**{matched_home} (Gospodarz)**")
+            st.write(f"Kurs Sprawiedliwy: **{fair_home:.2f}** | Bukmacher: **{bookie_h_odds if bookie_h_odds > 0 else 'Brak'}**")
+            if bookie_h_odds > 0:
+                ev_h = (res.get("prob_home") * bookie_h_odds) - 1
+                kelly_h = calculate_kelly_stake(bankroll, res.get("prob_home"), bookie_h_odds)
+                if not is_high_risk and ev_h > 0 and 1.40 <= bookie_h_odds <= 2.80:
+                    st.success(f"✅ OPTYMALNY VALUE! EV: +{ev_h*100:.1f}% | Kelly: **{kelly_h:.2f} PLN**")
+                if st.button("➕ Zapisz typ gospodarza", key="save_home_btn"):
+                    save_bet(datetime.now().strftime("%Y-%m-%d"), f"{matched_away} @ {matched_home}", matched_home, bookie_h_odds)
+                    st.rerun()
+        with col_b2:
+            st.write(f"**{matched_away} (Gość)**")
+            st.write(f"Kurs Sprawiedliwy: **{fair_away:.2f}** | Bukmacher: **{bookie_a_odds if bookie_a_odds > 0 else 'Brak'}**")
+            if bookie_a_odds > 0:
+                ev_a = (res.get("prob_away") * bookie_a_odds) - 1
+                kelly_a = calculate_kelly_stake(bankroll, res.get("prob_away"), bookie_a_odds)
+                if not is_high_risk and ev_a > 0 and 1.40 <= bookie_a_odds <= 2.80:
+                    st.success(f"✅ OPTYMALNY VALUE! EV: +{ev_a*100:.1f}% | Kelly: **{kelly_a:.2f} PLN**")
+                if st.button("➕ Zapisz typ gościa", key="save_away_btn"):
+                    save_bet(datetime.now().strftime("%Y-%m-%d"), f"{matched_away} @ {matched_home}", matched_away, bookie_a_odds)
+                    st.rerun()
 
 with tab2:
-    df_t = pd.DataFrame(list(teams_dict.values())).sort_values("NET_RATING", ascending=False)
-    st.dataframe(df_t, use_container_width=True, hide_index=True)
+    st.subheader(f"📊 Tabela Sezonu {season_year-1}/{season_year} (Wieloczynnikowa)")
+    df = pd.DataFrame(list(teams_dict.values())).sort_values(by="NET_RATING", ascending=False).reset_index(drop=True)
+    st.dataframe(df, use_container_width=True, hide_index=True)
 
 with tab3:
+    st.subheader("🎯 Terminal Analityczny & Krzywa Kapitału")
     bets = load_bets()
-    settled = [b for b in bets if b.get("status") in ["Wygrany", "Przegrany"]]
-    if not settled:
-        st.info("Brak rozliczonych zakładów w Supabase.")
+    if not bets:
+        st.info("Brak zapisanych typów w bazie chmurowej Supabase.")
     else:
-        settled = sorted(settled, key=lambda x: (x.get("date", ""), x.get("id", 0)))
-        cap = float(bankroll)
-        curve = [{"Nr": 0, "Kapitał": cap}]
-        total_stake = 0.0
-        total_ret = 0.0
-        for i, b in enumerate(settled, 1):
-            odds = float(b.get("odds", 1.9))
-            p_est = 1.0 / odds
-            stake = 10.0 if staking_mode.startswith("Płaska") else max(5.0, calculate_kelly_stake(cap, min(0.85, p_est + 0.05), odds))
-            total_stake += stake
-            if b.get("status") == "Wygrany":
-                ret = odds * stake
-                total_ret += ret
-                cap += (ret - stake)
-            else:
-                cap -= stake
-            curve.append({"Nr": i, "Kapitał": round(cap, 2)})
-        profit = total_ret - total_stake
-        roi = (profit / total_stake * 100) if total_stake else 0.0
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Zysk", f"{profit:+.2f} PLN")
-        c2.metric("ROI", f"{roi:+.2f}%")
-        c3.metric("Kapitał końcowy", f"{cap:.2f} PLN")
-        df_c = pd.DataFrame(curve)
-        chart = alt.Chart(df_c).mark_line(color="#00E676", strokeWidth=3).encode(x="Nr:Q", y=alt.Y("Kapitał:Q", scale=alt.Scale(zero=False)))
-        st.altair_chart(chart, use_container_width=True) 
+        df_bets = pd.DataFrame(bets)
+        settled = [b for b in bets if b.get("status") in ["Wygrany", "Przegrany"]]
+        if settled:
+            settled_sorted = sorted(settled, key=lambda x: (x.get("date", ""), x.get("id", 0)))
+            won = [b for b in settled_sorted if b.get("status") == "Wygrany"]
+            win_rate = (len(won) / len(settled_sorted)) * 100
+            total_staked = len(settled_sorted)
+            total_returns = sum([float(b.get("odds", 1.9)) for b in won])
+            total_profit = total_returns - total_staked
+            roi = ((total_returns - total_staked) / total_staked) * 100 if total_staked > 0 else 0.0
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Rozliczone typy", f"{len(settled_sorted)}")
+            c2.metric("Zysk (jednostki)", f"{total_profit:+.2f}")
+            c3.metric("Win Rate", f"{win_rate:.1f}%")
+            c4.metric("ROI", f"{roi:+.2f}%")
+
+            # Krzywa kapitału (Altair)
+            cap = float(bankroll)
+            curve = [{"Nr": 0, "Kapitał": cap, "Data": "Start"}]
+            stake_unit = 10.0
+            for idx, b in enumerate(settled_sorted, 1):
+                odds_val = float(b.get("odds", 1.9))
+                if b.get("status") == "Wygrany":
+                    cap += (odds_val - 1.0) * stake_unit
+                else:
+                    cap -= stake_unit
+                curve.append({"Nr": idx, "Kapitał": round(cap, 2), "Data": str(b.get("date", ""))})
+            df_curve = pd.DataFrame(curve)
+            chart = (
+                alt.Chart(df_curve)
+                .mark_line(color="#00E676", strokeWidth=2.5)
+                .encode(
+                    x=alt.X("Nr:Q", title="Numer zakładu"),
+                    y=alt.Y("Kapitał:Q", title="Kapitał (PLN)", scale=alt.Scale(zero=False)),
+                    tooltip=["Nr", "Data", "Kapitał"],
+                )
+                .properties(height=300)
+            )
+            st.altair_chart(chart, use_container_width=True)
+
+        st.dataframe(df_bets, use_container_width=True, hide_index=True)
+        if st.button("Wyczyść całą bazę typów w chmurze", key="clear_db_btn"):
+            clear_bets()
+            st.rerun()
+
+with tab4:
+    st.subheader("🧠 Granularny Profiler Skuteczności Drużyn i Rynków")
+    bets_all = load_bets()
+    settled_all = [b for b in bets_all if b.get("status") in ["Wygrany", "Przegrany"]]
+    if not settled_all:
+        st.info("Brak rozliczonych zakładów.")
+    else:
+        df_full = pd.DataFrame(settled_all)
+        df_full['is_won'] = df_full['status'].apply(lambda x: 1 if x == "Wygrany" else 0)
+        st.dataframe(df_full[['date', 'match', 'pick', 'odds', 'status', 'score']], use_container_width=True, hide_index=True)
+
+with tab5:
+    st.subheader("📅 Audyt Kolejki (Matchday & Gameweek Analytics)")
+    bets_all_tab5 = load_bets()
+    if not bets_all_tab5:
+        st.info("Brak zapisanych typów.")
+    else:
+        df_tab5 = pd.DataFrame(bets_all_tab5)
+        available_dates = sorted(df_tab5['date'].dropna().unique(), reverse=True)
+        selected_date = st.selectbox("Wybierz datę kolejki:", available_dates, key="select_gameweek_date")
+        df_gw = df_tab5[df_tab5['date'] == selected_date]
+        st.dataframe(df_gw, use_container_width=True, hide_index=True)
